@@ -1,4 +1,3 @@
-# app.py
 import streamlit as st
 import pandas as pd
 from API.servico_previsao import carregar_opcoes_veiculos, prever_valor_carro

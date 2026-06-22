@@ -133,10 +133,18 @@ def treinar():
     print(f"-> R² Validado (CV): {scores_reg.mean():.3f} ± {scores_reg.std():.3f}")
     reg.fit(X, y_reg)
 
+    # 5.1 Calcular e salvar o RMSE real do regressor
+    from sklearn.metrics import mean_squared_error
+    import numpy as np
+    y_pred_reg = reg.predict(X)
+    rmse = np.sqrt(mean_squared_error(y_reg, y_pred_reg))
+    print(f"-> RMSE do Regressor (treino): {rmse:.2f} p.p.")
+
     # 6. Salvar Inteligência
     os.makedirs(MODEL_DIR, exist_ok=True)
     joblib.dump(clf, os.path.join(MODEL_DIR, "car_model.pkl"))
     joblib.dump(reg, os.path.join(MODEL_DIR, "car_regressor.pkl"))
+    joblib.dump(rmse, os.path.join(MODEL_DIR, "car_rmse.pkl"))
     joblib.dump(FEATURES, os.path.join(MODEL_DIR, "car_features.pkl"))
     joblib.dump(le_classe.classes_.tolist(), os.path.join(MODEL_DIR, "car_classes.pkl"))
     

@@ -47,6 +47,7 @@ def _carregar():
     _cache["reg"] = joblib.load(os.path.join(_MODEL_DIR, "car_regressor.pkl"))
     _cache["enc"] = joblib.load(os.path.join(_MODEL_DIR, "car_encoders.pkl"))
     _cache["classes"] = joblib.load(os.path.join(_MODEL_DIR, "car_classes.pkl"))
+    _cache["rmse"] = joblib.load(os.path.join(_MODEL_DIR, "car_rmse.pkl"))
     return _cache
 
 # ---------------------------------------------------------------------------
@@ -83,9 +84,7 @@ def _prever_com_modelo(
     probs = clf.predict_proba(X)[0]
     variacao_media = float(reg.predict(X)[0])
 
-    midpoints = [c[2] for c in _CLASSES]
-    variancia = sum(p * (m_ - variacao_media) ** 2 for p, m_ in zip(probs, midpoints))
-    desvio = math.sqrt(max(variancia, 0))
+    desvio = m["rmse"]  # erro real do regressor em pontos percentuais
 
     preco_predito = preco_atual * (1 + variacao_media / 100)
     ic_lower = preco_atual * (1 + (variacao_media - _Z95 * desvio) / 100)
@@ -99,7 +98,7 @@ def _prever_com_modelo(
     return {
         "preco_predito": round(preco_predito, 2),
         "variacao_percentual": round(variacao_media, 2),
-        "desvio_padrao_pct": round(desvio, 2),
+        "desvio_padrao_pct": round(float(desvio), 2),
         "ic_95": {"lower": round(ic_lower, 2), "upper": round(ic_upper, 2)},
         "classificacoes": classificacoes,
         "fonte_predicao": "modelo_treinado",
