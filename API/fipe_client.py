@@ -1,3 +1,4 @@
+#API/fipeclient.py
 import requests
 import streamlit as st
 
@@ -6,6 +7,10 @@ _TIMEOUT = 10
 
 
 def _get(url: str):
+    api_key = st.secrets.get("FIPE_API_KEY", "")
+    headers = {}
+    if api_key:
+        headers["X-Subscription-Token"] = api_key
     r = requests.get(url, timeout=_TIMEOUT)
     r.raise_for_status()
     return r.json()

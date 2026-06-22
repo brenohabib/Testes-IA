@@ -1,7 +1,7 @@
+# app.py
 import streamlit as st
 import pandas as pd
-from API.fipe_client import buscar_marcas, buscar_modelos, buscar_anos
-from API.servico_previsao import prever_valor_carro
+from API.servico_previsao import carregar_opcoes_veiculos, prever_valor_carro
 
 st.set_page_config(
     page_title="Predição FIPE",
@@ -9,54 +9,34 @@ st.set_page_config(
     layout="wide",
 )
 
-
 def fmt_brl(valor: float) -> str:
     """Formata float para moeda brasileira: R$ 50.000,00"""
     s = f"{valor:,.2f}"
     return "R$ " + s.replace(".", "§").replace(",", ".").replace("§", ",")
 
+st.title("Predição de Valor de Veículo — Tabela FIPE (Offline)")
 
-st.title("Predição de Valor de Veículo — Tabela FIPE")
+# 1. Carrega as opções do CSV para a interface
+opcoes_veiculos = carregar_opcoes_veiculos()
+
+if not opcoes_veiculos:
+    st.error("Arquivo CSV não encontrado. Verifique a pasta 'dados/'.")
+    st.stop()
 
 # ---------------------------------------------------------------------------
-# Sidebar — entradas com dados reais da API
+# Sidebar — entradas com dados do CSV
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("Parâmetros")
 
-    with st.spinner("Carregando marcas..."):
-        try:
-            marcas = buscar_marcas()
-        except Exception as e:
-            st.error(f"Falha ao buscar marcas: {e}")
-            st.stop()
+    marcas_disponiveis = sorted(list(opcoes_veiculos.keys()))
+    marca_nome = st.selectbox("Marca", marcas_disponiveis)
 
-    nomes_marcas = [m["name"] for m in marcas]
-    marca_nome = st.selectbox("Marca", nomes_marcas)
-    marca_code = next(m["code"] for m in marcas if m["name"] == marca_nome)
+    modelos_disponiveis = opcoes_veiculos[marca_nome]
+    modelo_nome = st.selectbox("Modelo", modelos_disponiveis)
 
-    with st.spinner("Carregando modelos..."):
-        try:
-            modelos = buscar_modelos(marca_code)
-        except Exception as e:
-            st.error(f"Falha ao buscar modelos: {e}")
-            st.stop()
-
-    nomes_modelos = [m["name"] for m in modelos]
-    modelo_nome = st.selectbox("Modelo", nomes_modelos)
-    modelo_code = next(m["code"] for m in modelos if m["name"] == modelo_nome)
-
-    with st.spinner("Carregando anos..."):
-        try:
-            anos = buscar_anos(marca_code, modelo_code)
-        except Exception as e:
-            st.error(f"Falha ao buscar anos: {e}")
-            st.stop()
-
-    nomes_anos = [a["name"] for a in anos]
-    ano_nome = st.selectbox("Ano / Combustível", nomes_anos)
-    ano_code = next(a["code"] for a in anos if a["name"] == ano_nome)
-    ano_veiculo = int(ano_code.split("-")[0])
+    # Entradas de ano simplificadas para rodar com o modelo base
+    ano_veiculo = st.number_input("Ano de Fabricação", min_value=1990, max_value=2026, value=2015, step=1)
 
     ano_predicao = st.number_input(
         "Ano de predição", min_value=2026, max_value=2040, value=2028, step=1
@@ -75,9 +55,10 @@ if not calcular:
     )
     st.stop()
 
-with st.spinner("Consultando FIPE e gerando predição..."):
+with st.spinner("Consultando dados históricos e gerando predição..."):
     try:
-        resultado = prever_valor_carro(marca_code, modelo_code, ano_code, ano_predicao)
+        # Chama a nossa API offline com a matemática híbrida
+        resultado = prever_valor_carro(marca_nome, modelo_nome, ano_veiculo, ano_predicao)
     except Exception as e:
         st.error(f"Erro ao calcular predição: {e}")
         st.stop()
@@ -96,11 +77,10 @@ st.subheader(
     f"  ·  {ano_veiculo}  →  predição para {ano_predicao}"
 )
 fonte = resultado.get("fonte_predicao", "simulado")
-label_fonte = "Modelo treinado (FIPE)" if fonte == "modelo_treinado" else "Simulado — rode scripts/treinar_modelo.py para ativar o modelo real"
+label_fonte = "Modelo treinado (Offline)" if fonte == "modelo_treinado" else "Simulado — rode o treinamento para ativar o modelo real"
 st.caption(
     f"Referência FIPE: {fipe.get('referenceMonth', '—')}  ·  "
     f"Código FIPE: {fipe.get('codeFipe', '—')}  ·  "
-    f"Combustível: {fipe.get('fuel', '—')}  ·  "
     f"Predição: {label_fonte}"
 )
 st.divider()
@@ -108,7 +88,7 @@ st.divider()
 # --- Métricas principais ---
 c1, c2, c3, c4 = st.columns(4)
 c1.metric(
-    f"Preço FIPE ({fipe.get('referenceMonth', '—')})",
+    f"Preço Base Estimado",
     fmt_brl(preco_atual),
 )
 c2.metric(
@@ -154,25 +134,25 @@ st.divider()
 # --- Série temporal: histórico estimado + predição ---
 st.subheader("Evolução estimada do valor")
 
-CORTE = 2025
+CORTE = 2026
 anos_serie = list(range(max(ano_veiculo, 2015), ano_predicao + 1))
 
 # Histórico: depreciação média de 9% a.a. estimada retroativamente
-anos_desde_corte = CORTE - ano_veiculo
-preco_inicial = preco_atual / (0.91 ** anos_desde_corte)
+anos_desde_corte = max(0, CORTE - ano_veiculo)
+preco_inicial = preco_atual / (0.91 ** anos_desde_corte) if anos_desde_corte > 0 else preco_atual
 
 valores = [
-    int(preco_inicial * (0.91 ** (ano - ano_veiculo)))
+    int(preco_inicial * (0.91 ** max(0, ano - ano_veiculo)))
     for ano in anos_serie
 ]
 
 df_serie = pd.DataFrame(
     {
         "Ano": anos_serie,
-        "Histórico (FIPE)": [
+        "Histórico (Estimado)": [
             v if ano <= CORTE else None for ano, v in zip(anos_serie, valores)
         ],
-        "Predição (modelo)": [
+        "Predição (Modelo)": [
             v if ano >= CORTE else None for ano, v in zip(anos_serie, valores)
         ],
     }
@@ -180,6 +160,6 @@ df_serie = pd.DataFrame(
 
 st.line_chart(df_serie)
 st.caption(
-    "Tendência histórica estimada com base na depreciação média a partir do preço de referência FIPE. "
-    "Predição gerada por modelo de aprendizado de máquina — apenas para fins ilustrativos."
+    "Tendência histórica estimada com base na depreciação média a partir do preço base. "
+    "Predição gerada por modelo de aprendizado de máquina."
 )

@@ -1,118 +1,147 @@
-import pandas as pd
-import numpy as np
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report
-import joblib
 import os
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.model_selection import cross_val_score, StratifiedKFold
+from sklearn.preprocessing import LabelEncoder
 
-def gerar_dados_sinteticos_carros():
-    np.random.seed(42)
+# Configurações do seu horizonte temporal
+ANOS_PREDICAO_RANGE = [1, 2, 3, 4, 5]  # Intervalos de anos que o modelo vai tentar prever
 
-    modelos_por_marca = {
-        'Fiat':       ['Uno', 'Palio', 'Argo', 'Strada', 'Toro'],
-        'Volkswagen': ['Gol', 'Polo', 'T-Cross', 'Virtus', 'Saveiro'],
-        'Chevrolet':  ['Onix', 'Tracker', 'S10', 'Spin', 'Cruze'],
-        'Toyota':     ['Corolla', 'Hilux', 'Yaris', 'RAV4', 'SW4'],
-        'Honda':      ['Civic', 'HR-V', 'City', 'Fit', 'CR-V'],
-    }
+CLASSES = [
+    "Forte desvalorização  (> −20%)",
+    "Desvalorização moderada (−10 a −20%)",
+    "Estável  (±10%)",
+    "Valorização moderada (+10 a +20%)",
+    "Forte valorização  (> +20%)",
+]
 
-    classes_alvo = [
-        "Forte desvalorização (> -20%)",
-        "Desvalorização moderada (-10 a -20%)",
-        "Estável (±10%)",
-        "Valorização moderada (+10 a +20%)",
-        "Forte valorização (> +20%)",
-    ]
+LIMITES = [-20.0, -10.0, 10.0, 20.0]  # Fronteiras entre as classes de desvalorização
 
-    registros = []
-    for marca, lista_modelos in modelos_por_marca.items():
-        for modelo in lista_modelos:
-            for ano_veiculo in range(2010, 2025):
-                for ano_predicao in range(2025, 2030):
-                    idade = ano_predicao - ano_veiculo
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CSV_PATH = os.path.join(BASE_DIR, "dados", "fipe_historico.csv")
+MODEL_DIR = os.path.join(BASE_DIR, "modelos")
 
-                    # Pesos mais equilibrados para o modelo aprender todas as classes
-                    if idade <= 2:
-                        pesos = [0.05, 0.10, 0.25, 0.35, 0.25]
-                    elif idade <= 5:
-                        pesos = [0.10, 0.25, 0.30, 0.25, 0.10]
-                    elif idade <= 10:
-                        pesos = [0.25, 0.30, 0.25, 0.15, 0.05]
-                    else:
-                        pesos = [0.35, 0.30, 0.20, 0.10, 0.05]
+def classificar(variacao_pct: float) -> str:
+    if variacao_pct < LIMITES[0]: return CLASSES[0]
+    elif variacao_pct < LIMITES[1]: return CLASSES[1]
+    elif variacao_pct <= LIMITES[2]: return CLASSES[2]
+    elif variacao_pct <= LIMITES[3]: return CLASSES[3]
+    return CLASSES[4]
 
-                    # Gera 4 amostras por combinação para aumentar o dataset
-                    for _ in range(4):
-                        classe = np.random.choice(classes_alvo, p=pesos)
-                        registros.append({
-                            'marca': marca,
-                            'modelo': modelo,
-                            'ano_veiculo': ano_veiculo,
-                            'ano_predicao': ano_predicao,
-                            'classe_valorizacao': classe,
-                        })
+def gerar_amostras(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Agrupa o mesmo carro (Marca + Modelo + Ano de Fabricação)
+    e compara o preço em diferentes Anos de Referência da FIPE.
+    """
+    amostras = []
+    
+    # Agrupa pelo carro exato
+    grupos = df.groupby(["marca", "modelo", "anoModelo"])
 
-    return pd.DataFrame(registros)
+    for (marca, modelo, ano_modelo), grupo in grupos:
+        # Ordena cronologicamente pelas tabelas FIPE
+        grupo = grupo.sort_values("anoReferencia")
+        
+        anos_ref = grupo["anoReferencia"].values
+        precos = grupo["valor"].values
 
+        for i in range(len(anos_ref)):          # Ano base da consulta
+            for j in range(i + 1, len(anos_ref)): # Ano futuro da consulta
+                
+                anos_diff = int(anos_ref[j] - anos_ref[i])
+                
+                # Só nos importamos com o intervalo se ele estiver no nosso alvo (1 a 5 anos)
+                if anos_diff not in ANOS_PREDICAO_RANGE:
+                    continue
 
-def treinar_modelo():
-    print("--- Iniciando Treinamento do Modelo de Carros ---")
+                # Cálculo de desvalorização/valorização real do carro
+                variacao_total = ((precos[j] - precos[i]) / precos[i]) * 100
+                
+                # Idade que o carro tinha no ano da primeira consulta
+                idade_veiculo = int(anos_ref[i] - ano_modelo)
 
-    df = gerar_dados_sinteticos_carros()
-    print(f"Dataset gerado: {len(df)} registros | {df['marca'].nunique()} marcas | {df['modelo'].nunique()} modelos")
-    print("\nDistribuição das classes:")
-    print(df['classe_valorizacao'].value_counts())
+                amostras.append({
+                    "marca": marca,
+                    "modelo": modelo,
+                    "idade_veiculo": idade_veiculo,
+                    "anos_predicao": anos_diff,
+                    "preco_base": precos[i],
+                    "variacao_total_pct": variacao_total,
+                    "classe": classificar(variacao_total),
+                })
 
-    features = ['marca', 'modelo', 'ano_veiculo', 'ano_predicao']
-    target = 'classe_valorizacao'
+    return pd.DataFrame(amostras)
 
-    X = df[features]
-    y = df[target]
+def treinar():
+    print("--- Iniciando Motor de IA de Carros ---")
+    
+    if not os.path.exists(CSV_PATH):
+        print(f"Erro: Arquivo não encontrado em {CSV_PATH}")
+        return
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
+    # 1. Leitura e Limpeza dos Dados Reais
+    df = pd.read_csv(CSV_PATH)
+    df = df.sample(frac=0.20, random_state=42)
+    print(f"Registros brutos carregados: {len(df)}")
+    df = df.dropna(subset=['marca', 'modelo', 'anoModelo', 'anoReferencia', 'valor'])
+
+    # 2. Geração da Lógica Temporal
+    amostras = gerar_amostras(df)
+    if len(amostras) < 50:
+        print(f"Amostras geradas insuficientes ({len(amostras)}). Seu CSV precisa de mais histórico do mesmo carro.")
+        return
+
+    print(f"Amostras de treinamento geradas com sucesso: {len(amostras)}")
+    print("\nDistribuição de classes encontradas na realidade:")
+    print(amostras["classe"].value_counts())
+
+    # 3. Encoding (Transformar texto em números para a IA)
+    le_marca = LabelEncoder()
+    le_modelo = LabelEncoder()
+    le_classe = LabelEncoder()
+
+    amostras["marca_enc"] = le_marca.fit_transform(amostras["marca"].astype(str))
+    amostras["modelo_enc"] = le_modelo.fit_transform(amostras["modelo"].astype(str))
+    amostras["classe_enc"] = le_classe.fit_transform(amostras["classe"])
+
+    # Estrutura simplificada sem o combustível
+    FEATURES = ["marca_enc", "modelo_enc", "idade_veiculo", "anos_predicao", "preco_base"]
+
+    X = amostras[FEATURES].values
+    y_cls = amostras["classe_enc"].values
+    y_reg = amostras["variacao_total_pct"].values
+
+    # 4. Classificador — Prediz a categoria geral
+    print("\nTreinando Classificador...")
+    clf = RandomForestClassifier(n_estimators=100, max_depth=10, random_state=42, n_jobs=-1)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    scores_cls = cross_val_score(clf, X, y_cls, cv=cv, scoring="accuracy", n_jobs=-1)
+    print(f"-> Acurácia Validada (CV): {scores_cls.mean():.2%} ± {scores_cls.std():.2%}")
+    clf.fit(X, y_cls)
+
+    # 5. Regressor — Prediz o percentual exato
+    print("\nTreinando Regressor...")
+    reg = RandomForestRegressor(n_estimators=100, max_depth=10, random_state=42, n_jobs=-1)
+    scores_reg = cross_val_score(reg, X, y_reg, cv=5, scoring="r2", n_jobs=-1)
+    print(f"-> R² Validado (CV): {scores_reg.mean():.3f} ± {scores_reg.std():.3f}")
+    reg.fit(X, y_reg)
+
+    # 6. Salvar Inteligência
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    joblib.dump(clf, os.path.join(MODEL_DIR, "car_model.pkl"))
+    joblib.dump(reg, os.path.join(MODEL_DIR, "car_regressor.pkl"))
+    joblib.dump(FEATURES, os.path.join(MODEL_DIR, "car_features.pkl"))
+    joblib.dump(le_classe.classes_.tolist(), os.path.join(MODEL_DIR, "car_classes.pkl"))
+    
+    # Salva os encoders para a API saber como traduzir os nomes que o usuário digitar
+    joblib.dump(
+        {"marca": le_marca, "modelo": le_modelo, "classe": le_classe},
+        os.path.join(MODEL_DIR, "car_encoders.pkl"),
     )
-    print(f"\nTreino: {len(X_train)} amostras | Teste: {len(X_test)} amostras")
 
-    numerical_features = ['ano_veiculo', 'ano_predicao']
-    categorical_features = ['marca', 'modelo']
+    print("\n[OK] Modelos salvos com sucesso na pasta 'modelos/'")
 
-    preprocessor = ColumnTransformer(transformers=[
-        ('num', StandardScaler(), numerical_features),
-        ('cat', OneHotEncoder(handle_unknown='ignore'), categorical_features),
-    ])
-
-    model = Pipeline(steps=[
-        ('preprocessor', preprocessor),
-        ('classifier', RandomForestClassifier(
-            random_state=42,
-            n_estimators=300,
-            max_depth=20,
-            min_samples_leaf=3,
-            class_weight='balanced',  # compensa automaticamente classes raras
-        )),
-    ])
-
-    model.fit(X_train, y_train)
-
-    y_pred = model.predict(X_test)
-    acuracia = accuracy_score(y_test, y_pred)
-
-    print(f"\nAcurácia nos 20% de teste: {acuracia:.2%}")
-    print("\nRelatório por classe:")
-    print(classification_report(y_test, y_pred, zero_division=0))
-
-    os.makedirs('modelos', exist_ok=True)
-    joblib.dump(model, 'modelos/car_model.pkl')
-    joblib.dump(features, 'modelos/car_features.pkl')
-    joblib.dump(model.classes_, 'modelos/car_classes.pkl')
-
-    print("\nModelo salvo com sucesso em 'modelos/'")
-
-
-if __name__ == '__main__':
-    treinar_modelo()
+if __name__ == "__main__":
+    treinar()
