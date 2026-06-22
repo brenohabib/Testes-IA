@@ -83,9 +83,14 @@ def treinar():
 
     # 1. Leitura e Limpeza dos Dados Reais
     df = pd.read_csv(CSV_PATH)
-    df = df.sample(frac=0.20, random_state=42)
-    print(f"Registros brutos carregados: {len(df)}")
     df = df.dropna(subset=['marca', 'modelo', 'anoModelo', 'anoReferencia', 'valor'])
+    
+    # Amostragem Inteligente: Sorteia 20% dos carros, mas mantém todo o histórico deles
+    carros_unicos = df[['marca', 'modelo', 'anoModelo']].drop_duplicates()
+    carros_amostra = carros_unicos.sample(frac=0.20, random_state=42)
+    df = df.merge(carros_amostra, on=['marca', 'modelo', 'anoModelo'])
+    
+    print(f"Registros após amostragem inteligente: {len(df)}")
 
     # 2. Geração da Lógica Temporal
     amostras = gerar_amostras(df)
