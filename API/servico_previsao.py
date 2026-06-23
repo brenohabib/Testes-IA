@@ -1,130 +1,167 @@
-# API/servico_previsao.py
-import joblib
-import pandas as pd
+import math
 import os
 import random
-import requests
+import joblib
+import pandas as pd
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL_PATH = os.path.join(BASE_DIR, 'modelos', 'car_model.pkl')
-FEATURES_PATH = os.path.join(BASE_DIR, 'modelos', 'car_features.pkl')
-CLASSES_PATH = os.path.join(BASE_DIR, 'modelos', 'car_classes.pkl')
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_MODEL_DIR = os.path.join(_BASE_DIR, "modelos")
+_CSV_PATH = os.path.join(_BASE_DIR, "dados", "fipe_historico.csv")
 
-_model = None
-_features = None
-_classes = None
+_CLASSES = [
+    ("Forte desvalorização  (> −20%)",          (-35.0, -21.0), -28.0),
+    ("Desvalorização moderada (−10 a −20%)",    (-20.0, -10.0), -15.0),
+    ("Estável  (±10%)",                         ( -9.9,   9.9),   0.0),
+    ("Valorização moderada (+10 a +20%)",        ( 10.0,  20.0),  15.0),
+    ("Forte valorização  (> +20%)",              ( 21.0,  35.0),  28.0),
+]
 
-def _carregar_modelos():
-    global _model, _features, _classes
-    if _model is None:
-        if not os.path.exists(MODEL_PATH):
-            raise FileNotFoundError("Modelos não encontrados. Rode 'python main/treinamento.py' primeiro.")
-        _model = joblib.load(MODEL_PATH)
-        _features = joblib.load(FEATURES_PATH)
-        _classes = joblib.load(CLASSES_PATH)
-    return _model, _features, _classes
+_Z95 = 1.96
+_ANO_REF = 2025
 
-import requests
+_cache: dict = {}
 
-def consultar_preco_fipe_real(marca_nome, modelo_nome, ano_veiculo):
-    """
-    Faz requisições HTTP reais para a API da Tabela FIPE.
-    Com resiliência contra bloqueios (Rate Limit) e validação de formato.
-    """
-    base_url = "https://parallelum.com.br/fipe/api/v1/carros"
-    # Um User-Agent complexo simula um navegador real e evita bloqueios da Parallelum
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    }
-    
-    try:
-        # 1. Buscar Marca
-        r_marcas = requests.get(f"{base_url}/marcas", headers=headers, timeout=10)
-        r_marcas.raise_for_status() # Lança erro se o servidor negar a conexão (Ex: erro 403 ou 429)
-        dados_marcas = r_marcas.json()
-        
-        # Previne o erro "string indices must be integers"
-        if isinstance(dados_marcas, dict) and "error" in dados_marcas:
-            raise ValueError(f"Bloqueio da API: {dados_marcas['error']}")
+def carregar_opcoes_veiculos():
+    """Função offline para alimentar os selects do frontend"""
+    if not os.path.exists(_CSV_PATH): return {}
+    df = pd.read_csv(_CSV_PATH, usecols=['marca', 'modelo'])
+    opcoes = {}
+    for marca in df['marca'].dropna().unique():
+        opcoes[marca] = sorted(df[df['marca'] == marca]['modelo'].dropna().unique().tolist())
+    return opcoes
 
-        marca_id = next((m['codigo'] for m in dados_marcas if m['nome'].lower() == marca_nome.lower()), None)
-        if not marca_id: raise ValueError(f"Marca '{marca_nome}' não encontrada na FIPE.")
+def _buscar_preco_base_csv(marca: str, modelo: str, ano: int) -> float:
+    """Busca o preço mais recente do carro no próprio CSV, substituindo a API online"""
+    if not os.path.exists(_CSV_PATH): return 50000.0
+    df = pd.read_csv(_CSV_PATH)
+    filtro = df[(df['marca'] == marca) & (df['modelo'] == modelo) & (df['anoModelo'] == ano)]
+    if filtro.empty: return 50000.0
+    return float(filtro.sort_values('anoReferencia', ascending=False).iloc[0]['valor'])
 
-        # 2. Buscar Modelo
-        r_modelos = requests.get(f"{base_url}/marcas/{marca_id}/modelos", headers=headers, timeout=10)
-        r_modelos.raise_for_status()
-        dados_modelos = r_modelos.json()
-        
-        modelo_id = next((m['codigo'] for m in dados_modelos['modelos'] if modelo_nome.lower() in m['nome'].lower()), None)
-        if not modelo_id: raise ValueError(f"Modelo '{modelo_nome}' não encontrado na FIPE.")
+def _modelo_disponivel() -> bool:
+    return os.path.exists(os.path.join(_MODEL_DIR, "car_model.pkl"))
 
-        # 3. Buscar Ano
-        r_anos = requests.get(f"{base_url}/marcas/{marca_id}/modelos/{modelo_id}/anos", headers=headers, timeout=10)
-        r_anos.raise_for_status()
-        dados_anos = r_anos.json()
-        
-        ano_id = next((a['codigo'] for a in dados_anos if str(ano_veiculo) in a['codigo']), None)
-        if not ano_id: raise ValueError(f"Ano '{ano_veiculo}' não encontrado para este modelo.")
+def _carregar():
+    if _cache: return _cache
+    _cache["clf"] = joblib.load(os.path.join(_MODEL_DIR, "car_model.pkl"))
+    _cache["reg"] = joblib.load(os.path.join(_MODEL_DIR, "car_regressor.pkl"))
+    _cache["enc"] = joblib.load(os.path.join(_MODEL_DIR, "car_encoders.pkl"))
+    _cache["classes"] = joblib.load(os.path.join(_MODEL_DIR, "car_classes.pkl"))
+    _cache["rmse"] = joblib.load(os.path.join(_MODEL_DIR, "car_rmse.pkl"))
+    return _cache
 
-        # 4. Buscar Preço Final
-        r_preco = requests.get(f"{base_url}/marcas/{marca_id}/modelos/{modelo_id}/anos/{ano_id}", headers=headers, timeout=10)
-        r_preco.raise_for_status()
-        dados_preco = r_preco.json()
-        
-        # Limpa string "R$ 50.000,00" para float 50000.00
-        valor_str = dados_preco['Valor'].replace('R$ ', '').replace('.', '').replace(',', '.')
-        return float(valor_str)
-        
-    except requests.exceptions.RequestException as e:
-        print(f"Erro de Conexão com a FIPE: O servidor recusou ou demorou muito. ({e})")
-        return 50000.0 # Valor de fallback
-    except Exception as e:
-        print(f"Aviso de Validação: {e}. Usando valor de fallback.")
-        return 50000.0 # Valor de fallback
+# ---------------------------------------------------------------------------
+# Predição com modelo treinado
+# ---------------------------------------------------------------------------
+def _prever_com_modelo(
+    preco_atual: float,
+    marca_nome: str,
+    modelo_nome: str,
+    ano_fabricacao: int,
+    ano_predicao: int,
+) -> dict:
+    m = _carregar()
+    clf, reg, enc = m["clf"], m["reg"], m["enc"]
+    classes_nomes = m["classes"]
 
-def prever_valor_carro(marca: str, modelo: str, ano_veiculo: int, ano_predicao: int):
-    """
-    Integra a IA com o valor real da internet.
-    """
-    model_ia, features, classes = _carregar_modelos()
+    def encode(encoder, valor):
+        try: return encoder.transform([str(valor)])[0]
+        except ValueError: return -1
 
-    # 1. Consulta a API Real (Em tempo real)
-    preco_fipe_atual = consultar_preco_fipe_real(marca, modelo, ano_veiculo)
+    idade = _ANO_REF - ano_fabricacao
+    anos_pred = ano_predicao - _ANO_REF
 
-    # 2. Preparar entrada para a IA
-    dados_entrada = {
-        'marca': marca,
-        'modelo': modelo,
-        'ano_veiculo': ano_veiculo,
-        'ano_predicao': ano_predicao
-    }
-    df_entrada = pd.DataFrame([dados_entrada], columns=features)
+    # Combina com as features do nosso treinamento offline:
+    # ["marca_enc", "modelo_enc", "idade_veiculo", "anos_predicao", "preco_base"]
+    X = [[
+        encode(enc["marca"], marca_nome),
+        encode(enc["modelo"], modelo_nome),
+        idade,
+        anos_pred,
+        preco_atual,
+    ]]
 
-    # 3. Realizar predição
-    predicao_classe = model_ia.predict(df_entrada)[0]
-    probabilidades = model_ia.predict_proba(df_entrada)[0]
+    probs = clf.predict_proba(X)[0]
+    variacao_media = float(reg.predict(X)[0])
 
-    lista_classificacoes = [
-        {"classe": classes[i], "probabilidade": float(prob)} 
-        for i, prob in enumerate(probabilidades)
+    desvio = m["rmse"]  # erro real do regressor em pontos percentuais
+
+    preco_predito = preco_atual * (1 + variacao_media / 100)
+    ic_lower = preco_atual * (1 + (variacao_media - _Z95 * desvio) / 100)
+    ic_upper = preco_atual * (1 + (variacao_media + _Z95 * desvio) / 100)
+
+    classificacoes = [
+        {"classe": nome, "probabilidade": float(p)}
+        for nome, p in zip(classes_nomes, probs)
     ]
 
-    confianca = int(max(probabilidades) * 100)
+    return {
+        "preco_predito": round(preco_predito, 2),
+        "variacao_percentual": round(variacao_media, 2),
+        "desvio_padrao_pct": round(float(desvio), 2),
+        "ic_95": {"lower": round(ic_lower, 2), "upper": round(ic_upper, 2)},
+        "classificacoes": classificacoes,
+        "fonte_predicao": "modelo_treinado",
+    }
 
-    # 4. Cálculo final usando o preço real da FIPE
-    variacao_percentual = 0.0
-    if "Forte desvalorização" in predicao_classe: variacao_percentual = random.uniform(-30.0, -21.0)
-    elif "Desvalorização moderada" in predicao_classe: variacao_percentual = random.uniform(-20.0, -10.0)
-    elif "Estável" in predicao_classe: variacao_percentual = random.uniform(-9.9, 9.9)
-    elif "Valorização moderada" in predicao_classe: variacao_percentual = random.uniform(10.0, 20.0)
-    elif "Forte valorização" in predicao_classe: variacao_percentual = random.uniform(21.0, 30.0)
+# ---------------------------------------------------------------------------
+# Predição simulada (fallback)
+# ---------------------------------------------------------------------------
+def _prever_simulado(preco_atual: float, marca_nome: str, modelo_nome: str, ano_predicao: int) -> dict:
+    semente = hash(f"{marca_nome}{modelo_nome}{ano_predicao}") % 100_000
+    rng = random.Random(semente)
 
-    preco_predito = preco_fipe_atual * (1 + (variacao_percentual / 100))
+    pesos = [rng.uniform(0.05, 0.45) for _ in _CLASSES]
+    total = sum(pesos)
+    probs = [p / total for p in pesos]
+    midpoints = [c[2] for c in _CLASSES]
+
+    variacao_media = sum(m * p for m, p in zip(midpoints, probs))
+    variancia = sum(p * (m - variacao_media) ** 2 for m, p in zip(midpoints, probs))
+    desvio = math.sqrt(variancia)
+
+    preco_predito = preco_atual * (1 + variacao_media / 100)
+    ic_lower = preco_atual * (1 + (variacao_media - _Z95 * desvio) / 100)
+    ic_upper = preco_atual * (1 + (variacao_media + _Z95 * desvio) / 100)
+
+    classificacoes = [
+        {"classe": nome, "probabilidade": prob}
+        for (nome, _, __), prob in zip(_CLASSES, probs)
+    ]
 
     return {
-        "preco_fipe_base": round(preco_fipe_atual, 2), # Adicionamos o preço base para o frontend mostrar
         "preco_predito": round(preco_predito, 2),
-        "variacao_percentual": round(variacao_percentual, 2),
-        "confianca": confianca,
-        "classificacoes": lista_classificacoes
+        "variacao_percentual": round(variacao_media, 2),
+        "desvio_padrao_pct": round(desvio, 2),
+        "ic_95": {"lower": round(ic_lower, 2), "upper": round(ic_upper, 2)},
+        "classificacoes": classificacoes,
+        "fonte_predicao": "simulado",
+    }
+
+# ---------------------------------------------------------------------------
+# Ponto de entrada público
+# ---------------------------------------------------------------------------
+def prever_valor_carro(marca_nome: str, modelo_nome: str, ano_veiculo: int, ano_predicao: int) -> dict:
+    
+    # 1. Substituímos a chamada da API FIPE pela busca no CSV local
+    preco_atual = _buscar_preco_base_csv(marca_nome, modelo_nome, ano_veiculo)
+    
+    # Mock visual para o dicionário que a sua interface espera receber
+    dados_fipe_mock = {
+        "brand": marca_nome,
+        "model": modelo_nome,
+        "referenceMonth": "Base CSV Histórica",
+        "codeFipe": "N/A",
+        "fuel": "N/A"
+    }
+
+    if _modelo_disponivel():
+        predicao = _prever_com_modelo(preco_atual, marca_nome, modelo_nome, ano_veiculo, ano_predicao)
+    else:
+        predicao = _prever_simulado(preco_atual, marca_nome, modelo_nome, ano_predicao)
+
+    return {
+        "dados_fipe": dados_fipe_mock,
+        "preco_fipe_base": round(preco_atual, 2),
+        **predicao,
     }
